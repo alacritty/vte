@@ -3,6 +3,7 @@ CHANGELOG
 
 ## Unreleased
 
+- Added `Handler::program_status` for `OSC 7501` and `Handler::prompt_start` for `OSC 133 ; A`
 - Added `Parser::is_idle` to check whether the parser is neither in an escape,
     nor a UTF-8 sequence
 - Fix parsing of UTF-8 graphemes split across `Parser::advance` calls

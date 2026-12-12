@@ -736,6 +736,19 @@ pub trait Handler {
     ///
     /// The `url` argument is a `file:` URL.
     fn set_cwd(&mut self, _url: Option<&str>) {}
+
+    /// Program status report (`OSC 7501`).
+    ///
+    /// `params` are the raw OSC parameters after the leading `7501`, for the
+    /// handler to parse. At most 15 are passed; any beyond that are dropped.
+    fn program_status(&mut self, _params: &[&[u8]], _terminator: &str) {}
+
+    /// Shell integration prompt start (`OSC 133 ; A`).
+    ///
+    /// `params` are the raw options after the `A`, such as `aid=` or `cl=`.
+    /// Prompts with a `k=` option other than `k=i` (secondary or right
+    /// prompts) are not reported.
+    fn prompt_start(&mut self, _params: &[&[u8]]) {}
 }
 
 bitflags! {
@@ -1541,6 +1554,17 @@ where
             // Reset text cursor color.
             b"112" => self.handler.reset_color(NamedColor::Cursor as usize),
 
+            // Shell integration prompt start.
+            b"133"
+                if params.get(1) == Some(&&b"A"[..])
+                    && !params[2..].iter().any(|p| p.starts_with(b"k=") && *p != b"k=i") =>
+            {
+                self.handler.prompt_start(&params[2..]);
+            },
+
+            // Program status.
+            b"7501" if params.len() >= 2 => self.handler.program_status(&params[1..], terminator),
+
             _ => unhandled(params),
         }
     }
@@ -2069,6 +2093,8 @@ mod tests {
         color: Option<Rgb>,
         reset_colors: Vec<usize>,
         cwd: Option<String>,
+        program_status: Vec<(Vec<Vec<u8>>, String)>,
+        prompt_starts: Vec<Vec<Vec<u8>>>,
     }
 
     impl Handler for MockHandler {
@@ -2104,6 +2130,15 @@ mod tests {
         fn set_cwd(&mut self, cwd: Option<&str>) {
             self.cwd = cwd.map(str::to_string);
         }
+
+        fn program_status(&mut self, params: &[&[u8]], terminator: &str) {
+            let params = params.iter().map(|p| p.to_vec()).collect();
+            self.program_status.push((params, terminator.to_owned()));
+        }
+
+        fn prompt_start(&mut self, params: &[&[u8]]) {
+            self.prompt_starts.push(params.iter().map(|p| p.to_vec()).collect());
+        }
     }
 
     impl Default for MockHandler {
@@ -2116,6 +2151,8 @@ mod tests {
                 color: None,
                 reset_colors: Vec::new(),
                 cwd: None,
+                program_status: Vec::new(),
+                prompt_starts: Vec::new(),
             }
         }
     }
@@ -2532,5 +2569,39 @@ mod tests {
         parser.advance(&mut handler, bytes);
 
         assert!(handler.cwd.is_none());
+    }
+
+    #[test]
+    fn parse_osc7501_program_status() {
+        let bytes: &[u8] = b"\x1b]7501\x07\x1b]7501;state=working\x1b\\\x1b]7501;?\x07";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, bytes);
+
+        assert_eq!(handler.program_status, vec![
+            (vec![b"state=working".to_vec()], "\x1b\\".to_owned()),
+            (vec![b"?".to_vec()], "\x07".to_owned()),
+        ]);
+    }
+
+    #[test]
+    fn parse_osc133_prompt_start() {
+        let bytes: &[u8] = concat!(
+            "\x1b]133;A\x1b\\",
+            "\x1b]133;B\x1b\\",
+            "\x1b]133;A;k=i;aid=1\x07",
+            "\x1b]133;A;k=s\x07",
+            "\x1b]133;A;k=r\x07",
+        )
+        .as_bytes();
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, bytes);
+
+        assert_eq!(handler.prompt_starts, vec![vec![], vec![b"k=i".to_vec(), b"aid=1".to_vec()]]);
     }
 }
