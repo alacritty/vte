@@ -31,3 +31,6 @@ serde = { version = "1.0.160", features = ["derive"], optional = true }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.cargo]
+unused_dependencies = "allow"
