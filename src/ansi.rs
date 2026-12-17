@@ -247,10 +247,6 @@ struct ProcessorState<T: Timeout> {
 
     /// State for synchronized terminal updates.
     sync_state: SyncState<T>,
-
-    /// Set on `command_start` or `command_executed` and cleared on
-    /// `command_finished`. Used to ignore `command_finished` when not set.
-    command_started: bool,
 }
 
 #[derive(Debug)]
@@ -706,17 +702,43 @@ pub trait Handler {
     /// Set hyperlink.
     fn set_hyperlink(&mut self, _: Option<Hyperlink>) {}
 
-    /// Mark the start of the prompt.
-    fn prompt_start(&mut self) {}
+    /// Request to create a fresh line for a prompt (OSC 133 command `L`).
+    ///
+    /// If the cursor it at column 0, do nothing, otherwise start a
+    /// new line with the equivalent of `\r\n`.
+    ///
+    /// This is part of the [Semantic Prompt] spec.
+    ///
+    /// [Semantic Prompt]: https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md
+    fn fresh_line(&mut self) {}
 
-    /// Mark the start of the command the user types, after the prompt.
-    fn command_start(&mut self) {}
+    /// Create a new prompt on a fresh line (OSC 133 commands `A` or
+    /// `N`).
+    ///
+    /// This marks the start of a [Semantic Prompt] and is typically
+    /// followed by calls to `user_input_start`, `prompt_start`,
+    /// `command_executed` and `command_finished`.
+    ///
+    /// [Semantic Prompt]: https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md
+    fn new_prompt(&mut self, _: &NewPromptOptions) {}
 
-    /// Mark that the command was executed and its output begins.
-    fn command_executed(&mut self) {}
+    /// Explicitly mark the start of a prompt (OSC 133 command `P`).
+    ///
+    /// This is typically only used for marking right prompts, as
+    /// `new_prompt` implicitly marks the start of a prompt.
+    fn prompt_start(&mut self, _: &PromptStartOptions) {}
 
-    /// Mark that the command finished, with its exit status when known.
-    fn command_finished(&mut self, _: Option<u8>) {}
+    /// Mark the start of the command the user types, after a prompt
+    /// (OSC 133 command `B`).
+    fn user_input_start(&mut self) {}
+
+    /// Mark that the command was executed and its output begins (OSC 133
+    /// command `C`).
+    fn command_executed(&mut self, _: &CommandExecutedOptions) {}
+
+    /// Mark that the command finished, with its exit status, when known (OSC
+    /// 133 command `D`).
+    fn command_finished(&mut self, _: &CommandFinishedOptions) {}
 
     /// Set mouse cursor icon.
     fn set_mouse_cursor_icon(&mut self, _: CursorIcon) {}
@@ -1304,6 +1326,314 @@ pub enum ScpUpdateMode {
     PresentationToData,
 }
 
+/// Option for OSC 133 commands `A` or `N`.
+#[derive(Debug, Eq, PartialEq, Default)]
+pub struct NewPromptOptions<'a> {
+    /// Identifier for the application that issued the command.
+    pub aid: Option<&'a str>,
+
+    /// Identifies the kind of prompts.
+    pub kind: Option<PromptKind>,
+
+    /// Specifies how to move the cursor when the user clicks on the prompt.
+    pub click_line: Option<ClickLine>,
+
+    /// The application is capable of handling mouse events.
+    ///
+    /// This option tells the terminal that it can issue SGR mouse
+    /// events to move the cursor and click on expansion options.
+    ///
+    /// This is a [Kitty extension to OSC 133].
+    ///
+    /// [Kitty extension to OSC 133]: https://sw.kovidgoyal.net/kitty/shell-integration/#notes-for-shell-developers
+    pub click_events: Option<ClickEvents>,
+
+    /// Use a special key instead of arrow keys to move the cursor.
+    ///
+    /// When this is set, the terminal can issue `CSI "1u"` for moving
+    /// the cursor forward and `CSI "1;1u"` for moving the cursor
+    /// backward.
+    ///
+    /// This is a [Kitty extension to OSC 133].
+    ///
+    /// [Kitty extension to OSC 133]: https://sw.kovidgoyal.net/kitty/shell-integration/#notes-for-shell-developers
+    pub special_key: bool,
+
+    /// If true, the shell will not redraw the prompt on resize, so
+    /// the terminal should not erase it.
+    ///
+    /// This is a [Kitty extension to OSC 133].
+    ///
+    /// [Kitty extension to OSC 133]: https://sw.kovidgoyal.net/kitty/shell-integration/#notes-for-shell-developers
+    pub redraw_disabled: bool,
+
+    /// The new prompt may implicitly terminate previous command (OSC
+    /// 133 commmand `N`).
+    pub terminate_previous_command: bool,
+}
+
+impl<'a> NewPromptOptions<'a> {
+    /// Parse options for OSC command `A`.
+    fn parse_a(params: &'a [&'a [u8]]) -> Self {
+        Self::parse(params, false)
+    }
+
+    /// Parse options for OSC command `N`.
+    fn parse_n(params: &'a [&'a [u8]]) -> Self {
+        Self::parse(params, true)
+    }
+
+    /// Parse options for OSC command `A` or `N`.
+    fn parse(params: &'a [&'a [u8]], terminate_previous_command: bool) -> Self {
+        let kv = KeyValueParams::parse(params);
+        Self {
+            aid: kv.get_utf8_str(b"aid"),
+            kind: PromptKind::parse_from(&kv),
+            click_line: ClickLine::parse_from(&kv),
+            click_events: ClickEvents::parse_from(&kv),
+            special_key: kv.get(b"special_key").map(|v| v == b"1").unwrap_or(false),
+            redraw_disabled: kv.get(b"redraw").map(|v| v == b"0").unwrap_or(false),
+            terminate_previous_command,
+        }
+    }
+}
+
+/// Options for OSC 133 command `P`.
+#[derive(Debug, Eq, PartialEq, Default)]
+pub struct PromptStartOptions {
+    /// What kind of prompt is being started.
+    pub kind: Option<PromptKind>,
+}
+
+impl PromptStartOptions {
+    fn parse(params: &[&[u8]]) -> PromptStartOptions {
+        let kv = KeyValueParams::parse(params);
+        Self { kind: PromptKind::parse_from(&kv) }
+    }
+}
+
+/// Option for OSC 133 command `C`.
+#[derive(Debug, Eq, PartialEq, Default)]
+pub struct CommandExecutedOptions<'a> {
+    /// Command line that is about to be executed.
+    ///
+    /// The command line is formatted as `printf %q` would in Bash.
+    pub cmdline: Option<&'a str>,
+
+    /// Command line that is about to be executed, url-escaped command line.
+    pub cmdline_url: Option<&'a str>,
+}
+
+impl<'a> CommandExecutedOptions<'a> {
+    fn parse(params: &'a [&[u8]]) -> Self {
+        let kv = KeyValueParams::parse(params);
+
+        Self { cmdline: kv.get_utf8_str(b"cmdline"), cmdline_url: kv.get_utf8_str(b"cmdline_url") }
+    }
+}
+
+/// Option for OSC 133 command `D`.
+#[derive(Debug, Eq, PartialEq, Default)]
+pub struct CommandFinishedOptions<'a> {
+    /// Identifier for the application that issued the command.
+    pub aid: Option<&'a str>,
+
+    /// Command exit status.
+    pub exit_status: Option<u8>,
+
+    /// An error message.
+    ///
+    /// This is never an empty string.
+    pub err: Option<&'a str>,
+}
+
+impl<'a> CommandFinishedOptions<'a> {
+    fn parse(params: &'a [&'a [u8]]) -> Self {
+        if params.is_empty() {
+            Self::default()
+        } else {
+            let exit_status = str::from_utf8(params[0]).ok().and_then(|code| code.parse().ok());
+            let kv = KeyValueParams::parse(&params[1..]);
+            let aid = kv.get_utf8_str(b"aid");
+            let err = kv.get_utf8_str(b"err").filter(|v| !v.is_empty());
+
+            Self { exit_status, aid, err }
+        }
+    }
+}
+
+/// Ways in which the cursor can be moved to the position the user
+/// clicked on supported by OSC 133.
+#[derive(Debug, Eq, PartialEq, Copy, Clone)]
+pub enum ClickLine {
+    /// Move within a single line using the standard left/right arrow
+    /// keys.
+    Line,
+
+    /// Move within multiple lines, only using he standard left/right
+    /// arrow keys.
+    Multiline,
+
+    /// Carefully move within multiple lines, using the up/down arrow keys to
+    /// move between lines.
+    Vertical,
+
+    /// Move windin mutiple lines, using the up/down arrow keys to
+    /// move between line.
+    ///
+    /// This is similar to `Vertical` but guarantees that there are no
+    /// spurious spaces (spaces the cursor cannot go to) and that
+    /// "smart" vertical moves are implemented. Smart vertical moves
+    /// mean that, for example, when moving up two lines from
+    /// character 20 from a line that is larger than 20 characters but
+    /// through a line that is only 5 character the cursor does end up
+    /// on character 20.
+    SaferVertical,
+}
+
+impl ClickLine {
+    fn parse_from(kv: &KeyValueParams) -> Option<Self> {
+        match kv.get(b"cl") {
+            Some(b"line") => Some(ClickLine::Line),
+            Some(b"m") => Some(ClickLine::Multiline),
+            Some(b"v") => Some(ClickLine::Vertical),
+            Some(b"w") => Some(ClickLine::SaferVertical),
+            _ => None,
+        }
+    }
+}
+
+/// Kinds of prompts supported by OSC 133.
+#[derive(Debug, Eq, PartialEq, Copy, Clone)]
+pub enum PromptKind {
+    /// Initial prompt, which is the default.
+    Initial,
+
+    /// Continuation prompt.
+    ///
+    /// A continuation prompt allows the user to go back up to the
+    /// previous prompt.
+    Continuation,
+
+    /// Secondary prompt.
+    ///
+    /// A continuation prompt does *not* allow the user to go back up to
+    /// the previous prompt.
+    Secondary,
+
+    /// Right-aligned prompt.
+    Right,
+}
+
+impl PromptKind {
+    fn parse_from(kv: &KeyValueParams) -> Option<Self> {
+        match kv.get(b"k") {
+            Some(b"i") => Some(PromptKind::Initial),
+            Some(b"s") => Some(PromptKind::Secondary),
+            Some(b"c") => Some(PromptKind::Continuation),
+            Some(b"r") => Some(PromptKind::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Configure click events supported by the application for OSC 133.
+#[derive(Debug, Eq, PartialEq, Copy, Clone)]
+pub enum ClickEvents {
+    /// SGR format click events are relative to the top-left corner of
+    /// the terminal.
+    ///
+    /// This is the same as events that would be expected for
+    /// [NamedPrivateMode::ReportMouseClicks].
+    TerminalCoordinates,
+
+    /// SGR format click events are relative to the start of the
+    /// initial prompt.
+    PromptCoordinates,
+}
+
+impl ClickEvents {
+    fn parse_from(kv: &KeyValueParams) -> Option<Self> {
+        match kv.get(b"click_events") {
+            Some(b"1") => Some(ClickEvents::TerminalCoordinates),
+            Some(b"2") => Some(ClickEvents::PromptCoordinates),
+            _ => None,
+        }
+    }
+}
+
+/// Helper for parsing and accessing Key/Value OSC parameters.
+#[cfg(feature = "std")]
+struct KeyValueParams<'a> {
+    map: std::collections::BTreeMap<&'a [u8], &'a [u8]>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> KeyValueParams<'a> {
+    /// Parse `key=value` parameters.
+    ///
+    /// Invalid values are ignored.
+    fn parse(params: &[&'a [u8]]) -> Self {
+        Self {
+            map: params
+                .iter()
+                .flat_map(|kv| {
+                    if let Some(i) = kv.iter().position(|c| *c == b'=')
+                        && kv.len() > i
+                    {
+                        Some((&(*kv)[0..i], &(*kv)[i + 1..]))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Lookup a key and return its binary value.
+    fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
+        self.map.get(key).copied()
+    }
+
+    /// Lookup a key and return its value as a utf8 string.
+    ///
+    /// Invalid utf8 are skipped and returned as None.
+    fn get_utf8_str(&self, key: &[u8]) -> Option<&'a str> {
+        self.get(key).and_then(|v| str::from_utf8(v).ok())
+    }
+}
+
+/// Helper for parsing and accessing Key/Value OSC parameters.
+#[cfg(not(feature = "std"))]
+struct KeyValueParams<'a> {
+    params: &'a [&'a [u8]],
+}
+
+#[cfg(not(feature = "std"))]
+impl<'a> KeyValueParams<'a> {
+    /// Parse `key=value` parameters.
+    ///
+    /// Invalid values are ignored.
+    fn parse(params: &'a [&'a [u8]]) -> Self {
+        Self { params }
+    }
+
+    /// Lookup a key and return its binary value.
+    fn get(&self, key: &[u8]) -> Option<&'a [u8]> {
+        self.params
+            .iter()
+            .flat_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix(b"=")))
+            .next()
+    }
+
+    /// Lookup a key and return its value as a utf8 string.
+    ///
+    /// Invalid utf8 are skipped and returned as None.
+    fn get_utf8_str(&self, key: &[u8]) -> Option<&'a str> {
+        self.get(key).and_then(|v| str::from_utf8(v).ok())
+    }
+}
+
 impl<'a, H, T> crate::Perform for Performer<'a, H, T>
 where
     H: Handler + 'a,
@@ -1562,23 +1892,26 @@ where
                 if params.len() < 2 {
                     return unhandled(params);
                 }
+                let rest = &params[2..];
                 match params[1] {
-                    b"A" => self.handler.prompt_start(),
+                    b"L" => self.handler.fresh_line(),
+                    b"A" => {
+                        self.handler.new_prompt(&NewPromptOptions::parse_a(rest));
+                    },
+                    b"N" => {
+                        self.handler.new_prompt(&NewPromptOptions::parse_n(rest));
+                    },
+                    b"P" => {
+                        self.handler.prompt_start(&PromptStartOptions::parse(rest));
+                    },
                     b"B" => {
-                        self.state.command_started = true;
-                        self.handler.command_start();
+                        self.handler.user_input_start();
                     },
                     b"C" => {
-                        self.state.command_started = true;
-                        self.handler.command_executed();
+                        self.handler.command_executed(&CommandExecutedOptions::parse(rest));
                     },
                     b"D" => {
-                        if self.state.command_started {
-                            self.state.command_started = false;
-                            let exit_code =
-                                params.get(2).and_then(|p| str::from_utf8(p).ok()?.parse().ok());
-                            self.handler.command_finished(exit_code);
-                        }
+                        self.handler.command_finished(&CommandFinishedOptions::parse(rest));
                     },
                     _ => unhandled(params),
                 }
@@ -2117,10 +2450,29 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     enum PromptEvent {
-        PromptStart,
-        CommandStart,
-        CommandExecuted,
-        CommandFinished(Option<u8>),
+        FreshLine,
+        NewPrompt {
+            aid: Option<String>,
+            kind: Option<PromptKind>,
+            click_line: Option<ClickLine>,
+            click_events: Option<ClickEvents>,
+            special_key: bool,
+            redraw_disabled: bool,
+            terminate_previous_command: bool,
+        },
+        PromptStart {
+            kind: Option<PromptKind>,
+        },
+        UserInputStart,
+        CommandExecuted {
+            cmdline: Option<String>,
+            cmdline_url: Option<String>,
+        },
+        CommandFinished {
+            exit_status: Option<u8>,
+            aid: Option<String>,
+            err: Option<String>,
+        },
     }
 
     impl Handler for MockHandler {
@@ -2157,20 +2509,43 @@ mod tests {
             self.cwd = cwd.map(str::to_string);
         }
 
-        fn prompt_start(&mut self) {
-            self.prompt_events.push(PromptEvent::PromptStart);
+        fn fresh_line(&mut self) {
+            self.prompt_events.push(PromptEvent::FreshLine);
         }
 
-        fn command_start(&mut self) {
-            self.prompt_events.push(PromptEvent::CommandStart);
+        fn new_prompt(&mut self, options: &NewPromptOptions) {
+            self.prompt_events.push(PromptEvent::NewPrompt {
+                aid: options.aid.map(str::to_string),
+                kind: options.kind,
+                click_line: options.click_line,
+                click_events: options.click_events,
+                special_key: options.special_key,
+                redraw_disabled: options.redraw_disabled,
+                terminate_previous_command: options.terminate_previous_command,
+            });
         }
 
-        fn command_executed(&mut self) {
-            self.prompt_events.push(PromptEvent::CommandExecuted);
+        fn user_input_start(&mut self) {
+            self.prompt_events.push(PromptEvent::UserInputStart);
         }
 
-        fn command_finished(&mut self, exit_code: Option<u8>) {
-            self.prompt_events.push(PromptEvent::CommandFinished(exit_code));
+        fn prompt_start(&mut self, options: &PromptStartOptions) {
+            self.prompt_events.push(PromptEvent::PromptStart { kind: options.kind });
+        }
+
+        fn command_executed(&mut self, options: &CommandExecutedOptions) {
+            self.prompt_events.push(PromptEvent::CommandExecuted {
+                cmdline: options.cmdline.map(str::to_string),
+                cmdline_url: options.cmdline_url.map(str::to_string),
+            });
+        }
+
+        fn command_finished(&mut self, options: &CommandFinishedOptions) {
+            self.prompt_events.push(PromptEvent::CommandFinished {
+                aid: options.aid.map(str::to_string),
+                exit_status: options.exit_status,
+                err: options.err.map(str::to_string),
+            });
         }
     }
 
@@ -2277,72 +2652,16 @@ mod tests {
         parser.advance(&mut handler, b"\x1b]133;C\x07");
         parser.advance(&mut handler, b"\x1b]133;D\x07");
 
-        assert_eq!(
-            handler.prompt_events,
-            vec![
-                PromptEvent::PromptStart,
-                PromptEvent::CommandStart,
-                PromptEvent::CommandExecuted,
-                PromptEvent::CommandFinished(None),
-            ]
+        let ev = handler.prompt_events.as_slice();
+        assert!(
+            matches!(ev, [
+                PromptEvent::NewPrompt { .. },
+                PromptEvent::UserInputStart,
+                PromptEvent::CommandExecuted { .. },
+                PromptEvent::CommandFinished { .. },
+            ]),
+            "not matched: {ev:?}"
         );
-    }
-
-    #[test]
-    fn osc_133_command_end_exit_code() {
-        let mut parser = Processor::<TestSyncHandler>::new();
-        let mut handler = MockHandler::default();
-
-        parser.advance(&mut handler, b"\x1b]133;C\x07");
-        parser.advance(&mut handler, b"\x1b]133;D;0\x07");
-        parser.advance(&mut handler, b"\x1b]133;C\x07");
-        parser.advance(&mut handler, b"\x1b]133;D;130\x07");
-
-        assert_eq!(
-            handler.prompt_events,
-            vec![
-                PromptEvent::CommandExecuted,
-                PromptEvent::CommandFinished(Some(0)),
-                PromptEvent::CommandExecuted,
-                PromptEvent::CommandFinished(Some(130)),
-            ]
-        );
-    }
-
-    #[test]
-    fn osc_133_command_finished_without_command_ignored() {
-        let mut parser = Processor::<TestSyncHandler>::new();
-        let mut handler = MockHandler::default();
-
-        // `prompt_start` does not begin a command, so `command_finished` has
-        // no preceding `command_start` or `command_executed`.
-        parser.advance(&mut handler, b"\x1b]133;A\x07");
-        parser.advance(&mut handler, b"\x1b]133;D;0\x07");
-
-        // This next `command_finished` is paired with a `command_start`, and
-        // the final `command_finished` with no new command start is ignored.
-        parser.advance(&mut handler, b"\x1b]133;B\x07");
-        parser.advance(&mut handler, b"\x1b]133;D\x07");
-        parser.advance(&mut handler, b"\x1b]133;D\x07");
-
-        assert_eq!(
-            handler.prompt_events,
-            vec![
-                PromptEvent::PromptStart,
-                PromptEvent::CommandStart,
-                PromptEvent::CommandFinished(None),
-            ]
-        );
-    }
-
-    #[test]
-    fn osc_133_st_terminated() {
-        let mut parser = Processor::<TestSyncHandler>::new();
-        let mut handler = MockHandler::default();
-
-        parser.advance(&mut handler, b"\x1b]133;A\x1b\\");
-
-        assert_eq!(handler.prompt_events, vec![PromptEvent::PromptStart]);
     }
 
     #[test]
@@ -2354,6 +2673,185 @@ mod tests {
         parser.advance(&mut handler, b"\x1b]133;Z\x07");
 
         assert!(handler.prompt_events.is_empty());
+    }
+
+    #[test]
+    fn osc_133_new_prompt() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;A;\x07");
+        parser.advance(&mut handler, b"\x1b]133;N\x07");
+        parser.advance(&mut handler, b"\x1b]133;A;aid=someid;k=s;cl=m\x07");
+        parser.advance(&mut handler, b"\x1b]133;A;click_events=1;redraw=0\x07");
+        parser.advance(&mut handler, b"\x1b]133;A;special_key=1\x07");
+        let ev = handler.prompt_events.as_slice();
+        match ev {
+            [
+                PromptEvent::NewPrompt { terminate_previous_command: false, .. },
+                PromptEvent::NewPrompt { terminate_previous_command: true, .. },
+                PromptEvent::NewPrompt {
+                    aid: Some(aid),
+                    kind: Some(PromptKind::Secondary),
+                    click_line: Some(ClickLine::Multiline),
+                    ..
+                },
+                PromptEvent::NewPrompt {
+                    click_events: Some(ClickEvents::TerminalCoordinates),
+                    redraw_disabled: true,
+                    ..
+                },
+                PromptEvent::NewPrompt { special_key: true, .. },
+            ] => {
+                assert_eq!(aid, "someid");
+            },
+            _ => {
+                panic!("not matched: {ev:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn osc_133_prompt_start() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;P;\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=s\x07");
+        assert_eq!(handler.prompt_events, vec![
+            PromptEvent::PromptStart { kind: None },
+            PromptEvent::PromptStart { kind: Some(PromptKind::Secondary) }
+        ]);
+    }
+
+    #[test]
+    fn osc_133_prompt_kind() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;P\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=i\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=s\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=c\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=r\x07");
+        parser.advance(&mut handler, b"\x1b]133;P;k=doesnotexist\x07");
+        assert_eq!(handler.prompt_events, vec![
+            PromptEvent::PromptStart { kind: None },
+            PromptEvent::PromptStart { kind: Some(PromptKind::Initial) },
+            PromptEvent::PromptStart { kind: Some(PromptKind::Secondary) },
+            PromptEvent::PromptStart { kind: Some(PromptKind::Continuation) },
+            PromptEvent::PromptStart { kind: Some(PromptKind::Right) },
+            PromptEvent::PromptStart { kind: None },
+        ]);
+    }
+
+    #[test]
+    fn osc_133_click_line() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;N\x07");
+        parser.advance(&mut handler, b"\x1b]133;N;cl=line\x07");
+        parser.advance(&mut handler, b"\x1b]133;N;cl=m\x07");
+        parser.advance(&mut handler, b"\x1b]133;N;cl=v\x07");
+        parser.advance(&mut handler, b"\x1b]133;N;cl=w\x07");
+        parser.advance(&mut handler, b"\x1b]133;N;cl=doesnotexist\x07");
+        let ev = handler.prompt_events.as_slice();
+        assert!(
+            matches!(ev, [
+                PromptEvent::NewPrompt { click_line: None, .. },
+                PromptEvent::NewPrompt { click_line: Some(ClickLine::Line), .. },
+                PromptEvent::NewPrompt { click_line: Some(ClickLine::Multiline), .. },
+                PromptEvent::NewPrompt { click_line: Some(ClickLine::Vertical), .. },
+                PromptEvent::NewPrompt { click_line: Some(ClickLine::SaferVertical), .. },
+                PromptEvent::NewPrompt { click_line: None, .. },
+            ]),
+            "not matched: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn osc_133_command_executed() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;C;\x07");
+        parser.advance(&mut handler, b"\x1b]133;C;cmdline=command1\x07");
+        parser.advance(&mut handler, b"\x1b]133;C;cmdline_url=command2\x07");
+        let ev = handler.prompt_events.as_slice();
+        match ev {
+            [
+                PromptEvent::CommandExecuted { cmdline: None, cmdline_url: None },
+                PromptEvent::CommandExecuted { cmdline: Some(cmdline), .. },
+                PromptEvent::CommandExecuted { cmdline_url: Some(cmdline_url), .. },
+            ] => {
+                assert_eq!(cmdline, "command1");
+                assert_eq!(cmdline_url, "command2");
+            },
+            _ => {
+                panic!("not matched: {ev:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn osc_133_command_finished() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b]133;D;\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;0\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;130\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;notanumber\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;0;err=\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;0;err=msg1\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;1;err=msg2\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;;err=msg3\x07");
+        parser.advance(&mut handler, b"\x1b]133;D;;aid=someid\x07");
+        let ev = handler.prompt_events.as_slice();
+        match ev {
+            [
+                PromptEvent::CommandFinished { exit_status: None, .. },
+                PromptEvent::CommandFinished { exit_status: Some(0), .. },
+                PromptEvent::CommandFinished { exit_status: Some(130), .. },
+                PromptEvent::CommandFinished { exit_status: None, .. },
+                PromptEvent::CommandFinished { exit_status: Some(0), err: None, .. },
+                PromptEvent::CommandFinished { exit_status: Some(0), err: Some(err1), .. },
+                PromptEvent::CommandFinished { exit_status: Some(1), err: Some(err2), .. },
+                PromptEvent::CommandFinished { exit_status: None, err: Some(err3), .. },
+                PromptEvent::CommandFinished { aid: Some(aid), .. },
+            ] => {
+                assert_eq!(err1, "msg1");
+                assert_eq!(err2, "msg2");
+                assert_eq!(err3, "msg3");
+                assert_eq!(aid, "someid");
+            },
+            _ => {
+                panic!("not matched: {ev:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn key_value_params() {
+        let kv = KeyValueParams::parse(&[b"invalid", b"key=value", b"empty=", b"=empty key"]);
+
+        assert_eq!(kv.get(b"notfound"), None);
+        assert_eq!(kv.get(b"invalid"), None);
+
+        assert_eq!(kv.get(b"key"), Some(&b"value"[..]));
+        assert_eq!(kv.get(b"empty"), Some(&b""[..]));
+        assert_eq!(kv.get(b""), Some(&b"empty key"[..]));
+    }
+
+    #[test]
+    fn key_value_params_get_utf8_str() {
+        let kv = KeyValueParams::parse(&[b"str=\xe2\x9c\x94", b"invalid-str=\xff\xff\xff"]);
+
+        assert_eq!(kv.get_utf8_str(b"str"), Some("\u{2714}"));
+
+        assert_eq!(kv.get_utf8_str(b"invalid-str"), None);
+        assert_eq!(kv.get(b"invalid-str"), Some(&b"\xff\xff\xff"[..]));
     }
 
     /// No exactly a test; useful for debugging.
