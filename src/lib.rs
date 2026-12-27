@@ -116,9 +116,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             i += self.advance_partial_utf8(performer, bytes);
         }
 
+        let mut ground_len = None;
         while i != bytes.len() {
             match self.state {
-                State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::Ground => i += self.advance_ground(performer, &bytes[i..], &mut ground_len),
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -151,9 +152,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             i += self.advance_partial_utf8(performer, bytes);
         }
 
+        let mut ground_len = None;
         while i != bytes.len() && !performer.terminated() {
             match self.state {
-                State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::Ground => i += self.advance_ground(performer, &bytes[i..], &mut ground_len),
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -605,10 +607,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// the escape character (`\x1b`). This allows more efficient parsing by
     /// using SIMD search with [`memchr`].
     #[inline]
-    fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
-        // Find the next escape character.
+    fn advance_ground<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        bytes: &[u8],
+        ground_len: &mut Option<usize>,
+    ) -> usize {
+        // Reuse the current ground span after a UTF-8 error, so each byte is
+        // searched for ESC at most once per advance call. The cache is local to
+        // that call and cleared when the span is consumed.
         let num_bytes = bytes.len();
-        let plain_chars = memchr::memchr(0x1B, bytes).unwrap_or(num_bytes);
+        let plain_chars =
+            ground_len.take().unwrap_or_else(|| memchr::memchr(0x1B, bytes).unwrap_or(num_bytes));
 
         // If the next character is ESC, just process it and short-circuit.
         if plain_chars == 0 {
@@ -648,13 +658,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                             performer.print('�');
                         }
 
-                        // Restart processing after the invalid bytes.
-                        //
-                        // While we could theoretically try to just re-parse
-                        // `bytes[valid_bytes + len..plain_chars]`, it's easier
-                        // to just skip it and invalid utf8 is pretty rare
-                        // anyway.
-                        valid_bytes + len
+                        // Restart after the invalid bytes, retaining the
+                        // already searched remainder before the next ESC.
+                        let processed = valid_bytes + len;
+                        *ground_len = Some(plain_chars - processed);
+                        processed
                     },
                     None => {
                         if plain_chars < num_bytes {
