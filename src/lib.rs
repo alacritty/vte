@@ -860,6 +860,8 @@ extern crate std;
 mod tests {
     use std::vec::Vec;
 
+    use pretty_assertions::assert_eq;
+
     use super::*;
 
     const OSC_BYTES: &[u8] = &[
