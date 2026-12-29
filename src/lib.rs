@@ -59,7 +59,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     intermediates: [u8; MAX_INTERMEDIATES],
     intermediate_idx: usize,
     params: Params,
-    param: u16,
+    param: Option<u16>,
     #[cfg(not(feature = "std"))]
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
@@ -464,8 +464,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     fn action_csi_dispatch<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         if self.params.is_full() {
             self.ignoring = true;
-        } else {
-            self.params.push(self.param);
+        } else if let Some(param) = self.param {
+            self.params.push(param);
         }
         performer.csi_dispatch(self.params(), self.intermediates(), self.ignoring, byte as char);
 
@@ -476,8 +476,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     fn action_hook<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         if self.params.is_full() {
             self.ignoring = true;
-        } else {
-            self.params.push(self.param);
+        } else if let Some(param) = self.param {
+            self.params.push(param);
         }
         performer.hook(self.params(), self.intermediates(), self.ignoring, byte as char);
         self.state = State::DcsPassthrough;
@@ -499,8 +499,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.extend(self.param);
-            self.param = 0;
+            self.params.extend(self.param.unwrap_or(0));
+            self.param = Some(0);
         }
     }
 
@@ -510,8 +510,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.push(self.param);
-            self.param = 0;
+            self.params.push(self.param.unwrap_or(0));
+            self.param = Some(0);
         }
     }
 
@@ -522,8 +522,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             self.ignoring = true;
         } else {
             // Continue collecting bytes into param.
-            self.param = self.param.saturating_mul(10);
-            self.param = self.param.saturating_add((byte - b'0') as u16);
+            self.param = Some(
+                self.param.unwrap_or(0).saturating_mul(10).saturating_add((byte - b'0') as u16),
+            );
         }
     }
 
@@ -574,7 +575,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     fn reset_params(&mut self) {
         self.intermediate_idx = 0;
         self.ignoring = false;
-        self.param = 0;
+        self.param = None;
 
         self.params.clear();
     }
@@ -1206,6 +1207,44 @@ mod tests {
                 assert!(!ignore);
             },
             _ => panic!("expected csi sequence"),
+        }
+    }
+
+    #[test]
+    fn csi_no_params() {
+        let input = b"\x1b[m";
+
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, input);
+
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::Csi(params, _, ignore, _) => {
+                assert_eq!(params.len(), 0);
+                assert!(!ignore);
+            },
+            _ => panic!("expected csi sequence"),
+        }
+    }
+
+    #[test]
+    fn dcs_no_params() {
+        let input = b"\x1bPm";
+
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, input);
+
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::DcsHook(params, _, ignore, _) => {
+                assert_eq!(params.len(), 0);
+                assert!(!ignore);
+            },
+            _ => panic!("expected dcs sequence"),
         }
     }
 
