@@ -7,6 +7,7 @@ CHANGELOG
     nor a UTF-8 sequence
 - Fix parsing of UTF-8 graphemes split across `Parser::advance` calls
 - Ignore `CSI 22 t` and `CSI 23 t` requests that target only the icon name
+- Fix panic when parsing legacy `#` colors with long components in OSC color sequences
 
 ## 0.15.0
 
