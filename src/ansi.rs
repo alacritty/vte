@@ -736,6 +736,56 @@ pub trait Handler {
     ///
     /// The `url` argument is a `file:` URL.
     fn set_cwd(&mut self, _url: Option<&str>) {}
+
+    /// Whether [sixel] bitmap graphics is supported by this handler.
+    ///
+    /// If true, this function enables passing DCS sixel sequences through sixel
+    /// handlers, starting with a [`Self::sixel_start`] call, followed by zero
+    /// or more [`Self::sixel_data`] calls, and finished by either a
+    /// [`Self::sixel_cancel`] or a [`Self::sixel_finish`]) call.
+    ///
+    /// Refer to the [VT330/VT340 Programmer Reference Manual] for details of
+    /// the sixel protocol.
+    ///
+    /// [sixel]: https://en.wikipedia.org/wiki/Sixel
+    /// [VT330/VT340 Programmer Reference Manual]: https://vt100.net/docs/vt3xx-gp/chapter14.html
+    fn supports_sixel(&self) -> bool {
+        false
+    }
+
+    /// Start a sixel bitmap graphics sequence.
+    ///
+    /// Unused if [`Self::supports_sixel`] returns `false`.
+    fn sixel_start(&mut self, _params: SixelParams) {}
+
+    /// Process some sixel bitmap graphics sequence.
+    ///
+    /// This function can be called multiple times for non-contiguous sequences.
+    ///
+    /// Unused if [`Self::supports_sixel`] returns `false`.
+    fn sixel_data(&mut self, _data: &[u8]) {}
+
+    /// Cancel the current sixel bitmap graphics sequence.
+    ///
+    /// This call typically indicates the current stream ended with a Cancel
+    /// ([`C0::CAN`]) or Substitute ([`C0::SUB`]) character.
+    ///
+    /// Cancelling a stream can be useful for discarding errorneous sixel
+    /// sequences. Note that some terminals treat cancellation same as normal
+    /// termination and flushes the available image instead of discarding the
+    /// image.
+    ///
+    /// Unused if [`Self::supports_sixel`] returns `false`.
+    fn sixel_cancel(&mut self) {}
+
+    /// Finish the current sixel bitmap graphics seqeunce.
+    ///
+    /// If `terminated` is false, this means the stream finished without ending
+    /// with a String Termination ([`C1::ST`]) character. This typically happens
+    /// due to terminating with an Escape ([`C0::ESC`]) character.
+    ///
+    /// Unused if [`Self::supports_sixel`] returns `false`.
+    fn sixel_finish(&mut self, _terminated: bool) {}
 }
 
 bitflags! {
@@ -1286,6 +1336,85 @@ pub enum ScpUpdateMode {
     ///
     /// Reflect presentation component changes in the data component.
     PresentationToData,
+}
+
+/// Parameters provided by the application in the beginning of a sixel sequence.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct SixelParams {
+    /// Pixel aspect ratio.
+    ///
+    /// Deprecated. The official recommendation per [the specification] is to
+    /// set this to zero *and* using the set raster attributes control decribed
+    /// later in the same documentation, e.g. in `\x1bPq"1;1...` or
+    /// `\x1bP0q"1;1...`, `"1;1` represents an aspect ratio of `1:1`; the first
+    /// `1` is referred as "Pan" and the latter `1` as "Pad" in the spec).
+    ///
+    /// Most terminals ignore this even if they parse it, but some (most notably
+    /// Windows Terminal, as of late 2026 early 2027) conformingly implements
+    /// this aspect ratio scaling property. As a result, and combined with the
+    /// fact the default being `2:1`, sending zero or omitting this parameter
+    /// entirely without sending set raster attributes control later might lead
+    /// to images being rendered in a seemingly skewed way.
+    ///
+    /// If you're an application author seeking maximum compatibility, it might
+    /// be plausible to send one of 7, 8, 9 values so that the saner default
+    /// `1:1` is used for terminals that stick to this legacy parameter, along
+    /// with sending the `"1;1...` pan/pad property in set raster attributes
+    /// control for a good measure.
+    ///
+    /// If you're a terminal author, there is no easy spec-compliant default
+    /// behavior for maximum compatibility. The historic default mapping to
+    /// `2:1` is what esentially makes this harder than it should be. It might
+    /// be more plausible to treat this unset/0 parameter as `1:1` instead,
+    /// despite being non-compliant with the spec, since an application can also
+    /// send explicit value `1` in the unlikely case they really want to scale
+    /// their image to `2:1` aspect ratio for whatever reason. In fact, treating
+    /// default as `1:1` is what the current behavior of many modern terminals
+    /// supporting sixel.
+    ///
+    /// [the specification]: https://vt100.net/docs/vt3xx-gp/chapter14.html
+    ///
+    /// | Value   | Pixel Aspect Ratio (Vertical:Horizontal) |
+    /// |---------|------------------------------------------|
+    /// | Omitted | 2:1 (default, but see details above)     |
+    /// | 0, 1    | 2:1                                      |
+    /// | 2       | 5:1                                      |
+    /// | 3, 4    | 3:1                                      |
+    /// | 5, 6    | 2:1                                      |
+    /// | 7, 8, 9 | 1:1                                      |
+    pub aspect_ratio: Option<u16>,
+
+    /// Selects how the terminal draws the background color.
+    ///
+    /// This parameter determines whether to paint background color for pixels
+    /// whose values specified as 0.
+    ///
+    /// This is honored by most modern terminals supporting sixel.
+    ///
+    /// There are three valid values:
+    ///
+    /// | Value            | Meaning                                   |
+    /// |------------------|-------------------------------------------|
+    /// | 0 or 2 (default) | Opaque, use the background color.         |
+    /// | 1                | Transparent, the preserve existing color. |
+    pub background_mode: Option<u16>,
+
+    /// The horizontal grid size parameter.
+    ///
+    /// Legacy, -mostly- unused in practice. The horizontal grid size is the
+    /// horizontal distance between two pixel dots. [The specification] mentions
+    /// that "the VT300 ignores this parameter because the horizontal grid size
+    /// is fixed", much like modern display systems and software.
+    ///
+    /// VT240 is reported to[^1] overload this parameter to determine background
+    /// color in the palette, but this does not seem to have a wide support by
+    /// modern terminal implementors either.
+    ///
+    /// [the specification]: https://vt100.net/docs/vt3xx-gp/chapter14.html
+    /// [^1]: See [this note](https://github.com/microsoft/terminal/blob/105bb39c99541ebe0e3a52ba4e8815b6d2bac2b9/src/terminal/adapter/SixelParser.cpp#L502-L506) in Windows Terminal's code.
+    pub grid_size: Option<u16>,
 }
 
 impl<'a, H, T> crate::Perform for Performer<'a, H, T>
@@ -2030,6 +2159,15 @@ pub mod C0 {
     pub const US: u8 = 0x1F;
     /// Delete, should be ignored by terminal.
     pub const DEL: u8 = 0x7F;
+}
+
+/// C1 set of 8-bit "extended ASCII" control characters (from ISO/IEC 2022 aka
+/// ANSI X3.41)
+#[allow(non_snake_case)]
+pub mod C1 {
+    /// String Terminator, terminates a string started by DCS, SOS, OSC, PM or
+    /// APC.
+    pub const ST: u8 = 0x9C;
 }
 
 // Tests for parsing escape sequences.
