@@ -119,6 +119,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::DcsPassthrough => {
+                    i += self.advance_dcs_passthrough_chunk(performer, &bytes[i..])
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -154,6 +157,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() && !performer.terminated() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::DcsPassthrough => {
+                    i += self.advance_dcs_passthrough_chunk(performer, &bytes[i..])
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -186,11 +192,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::DcsIgnore => self.anywhere(performer, byte),
             State::DcsIntermediate => self.advance_dcs_intermediate(performer, byte),
             State::DcsParam => self.advance_dcs_param(performer, byte),
-            State::DcsPassthrough => self.advance_dcs_passthrough(performer, byte),
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
             State::SosPmApcString => self.anywhere(performer, byte),
+            State::DcsPassthrough => unreachable!(),
             State::Ground => unreachable!(),
         }
     }
@@ -327,24 +333,45 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline(always)]
     fn advance_dcs_passthrough<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x7E => performer.put(byte),
+            byte if is_dcs_put(byte) => performer.put(byte),
             0x18 | 0x1A => {
-                performer.unhook();
+                performer.unhook_with(byte);
+                // `unhook_with` above should be sufficient here, however below
+                // `execute` call is kept for backward compatibility.
                 performer.execute(byte);
                 self.state = State::Ground
             },
             0x1B => {
-                performer.unhook();
+                performer.unhook_with(byte);
                 self.reset_params();
                 self.state = State::Escape
             },
             0x7F => (),
             0x9C => {
-                performer.unhook();
+                performer.unhook_with(byte);
                 self.state = State::Ground
             },
             _ => (),
         }
+    }
+
+    #[inline]
+    fn advance_dcs_passthrough_chunk<P: Perform>(
+        &mut self,
+        performer: &mut P,
+        bytes: &[u8],
+    ) -> usize {
+        let byte = bytes[0];
+        if !is_dcs_put(byte) {
+            self.advance_dcs_passthrough(performer, byte);
+            return 1;
+        }
+        let mut put_len = 1;
+        while put_len < bytes.len() && is_dcs_put(bytes[put_len]) {
+            put_len += 1;
+        }
+        performer.put_chunk(&bytes[..put_len]);
+        put_len
     }
 
     #[inline(always)]
@@ -757,6 +784,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     }
 }
 
+#[inline(always)]
+const fn is_dcs_put(byte: u8) -> bool {
+    matches!(byte, 0x00..=0x17 | 0x19 | 0x1C..=0x7E)
+}
+
 #[derive(PartialEq, Eq, Debug, Default, Copy, Clone)]
 enum State {
     CsiEntry,
@@ -810,11 +842,32 @@ pub trait Perform {
     /// `hook`. C0 controls will also be passed to the handler.
     fn put(&mut self, _byte: u8) {}
 
+    /// Pass bytes range as part of a device control string to the handle chosen
+    /// in `hook`. C0 controls will also be passed to the handler.
+    fn put_chunk(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.put(*byte);
+        }
+    }
+
     /// Called when a device control string is terminated.
     ///
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
+    #[deprecated(since = "0.15.1", note = "use unhook_with instead")]
+    // XXX: Double check above version number in PR.
     fn unhook(&mut self) {}
+
+    /// Called when a device control string is terminated.
+    ///
+    /// The previously selected handler should be notified that the DCS has
+    /// terminated. `end_of_data` is the control character ending the DCS,
+    /// typically one of [`ansi::C1::ST`], [`ansi::C0::CAN`], [`ansi::C0::SUB`]
+    /// or [`ansi::C0::ESC`]. This allows the handler to finish neatly.
+    fn unhook_with(&mut self, _end_of_data: u8) {
+        #[allow(deprecated, reason = "for backward compatibility")]
+        self.unhook()
+    }
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
@@ -884,9 +937,11 @@ mod tests {
         Esc(Vec<u8>, bool, u8),
         DcsHook(Vec<Vec<u16>>, Vec<u8>, bool, char),
         DcsPut(u8),
+        DcsPutChunk(Vec<u8>),
         Print(char),
         Execute(u8),
         DcsUnhook,
+        DcsUnhookWith(u8),
     }
 
     impl Perform for Dispatcher {
@@ -916,8 +971,16 @@ mod tests {
             self.dispatched.push(Sequence::DcsPut(byte));
         }
 
+        fn put_chunk(&mut self, bytes: &[u8]) {
+            self.dispatched.push(Sequence::DcsPutChunk(bytes.into()));
+        }
+
         fn unhook(&mut self) {
             self.dispatched.push(Sequence::DcsUnhook);
+        }
+
+        fn unhook_with(&mut self, end_of_data: u8) {
+            self.dispatched.push(Sequence::DcsUnhookWith(end_of_data));
         }
 
         fn print(&mut self, c: char) {
@@ -1285,8 +1348,8 @@ mod tests {
             },
             _ => panic!("expected dcs sequence"),
         }
-        assert_eq!(dispatcher.dispatched[1], Sequence::DcsPut(b'x'));
-        assert_eq!(dispatcher.dispatched[2], Sequence::DcsUnhook);
+        assert_eq!(dispatcher.dispatched[1], Sequence::DcsPutChunk(b"x".into()));
+        assert_eq!(dispatcher.dispatched[2], Sequence::DcsUnhookWith(0x9C));
     }
 
     #[test]
@@ -1297,7 +1360,7 @@ mod tests {
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 7);
+        assert_eq!(dispatcher.dispatched.len(), 3);
         match &dispatcher.dispatched[0] {
             Sequence::DcsHook(params, _, _, c) => {
                 assert_eq!(params, &[[0], [1]]);
@@ -1305,10 +1368,8 @@ mod tests {
             },
             _ => panic!("expected dcs sequence"),
         }
-        for (i, byte) in b"17/ab".iter().enumerate() {
-            assert_eq!(dispatcher.dispatched[1 + i], Sequence::DcsPut(*byte));
-        }
-        assert_eq!(dispatcher.dispatched[6], Sequence::DcsUnhook);
+        assert_eq!(dispatcher.dispatched[1], Sequence::DcsPutChunk(b"17/ab".into()));
+        assert_eq!(dispatcher.dispatched[2], Sequence::DcsUnhookWith(0x9C));
     }
 
     #[test]
@@ -1319,8 +1380,8 @@ mod tests {
 
         parser.advance(&mut dispatcher, INPUT);
 
-        assert_eq!(dispatcher.dispatched.len(), 6);
-        match &dispatcher.dispatched[5] {
+        assert_eq!(dispatcher.dispatched.len(), 4);
+        match &dispatcher.dispatched[3] {
             Sequence::Esc(intermediates, ..) => assert_eq!(intermediates, b"+"),
             _ => panic!("expected esc sequence"),
         }

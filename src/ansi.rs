@@ -1457,8 +1457,13 @@ where
     }
 
     #[inline]
-    fn unhook(&mut self) {
-        debug!("[unhandled unhook]");
+    fn put_chunk(&mut self, bytes: &[u8]) {
+        debug!("[unhandled put] bytes={:?}", bytes);
+    }
+
+    #[inline]
+    fn unhook_with(&mut self, end_of_data: u8) {
+        debug!("[unhandled unhook] terminating with {:?}", end_of_data);
     }
 
     #[inline]
