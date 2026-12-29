@@ -247,6 +247,9 @@ struct ProcessorState<T: Timeout> {
 
     /// State for synchronized terminal updates.
     sync_state: SyncState<T>,
+
+    /// State for DCS (Device Control String) processing.
+    dcs_state: Option<DcsState>,
 }
 
 #[derive(Debug)]
@@ -256,6 +259,14 @@ struct SyncState<T: Timeout> {
 
     /// Bytes read during the synchronized update.
     buffer: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum DcsState {
+    /// Representing DCS parsing a sixel graphics protocol sequence.
+    ///
+    /// Refer to [`Handler::supports_sixel`] for details.
+    Sixel,
 }
 
 impl<T: Timeout> Default for SyncState<T> {
@@ -1417,6 +1428,16 @@ pub struct SixelParams {
     pub grid_size: Option<u16>,
 }
 
+impl SixelParams {
+    fn new(
+        aspect_ratio: Option<u16>,
+        background_mode: Option<u16>,
+        grid_size: Option<u16>,
+    ) -> Self {
+        Self { aspect_ratio, background_mode, grid_size }
+    }
+}
+
 impl<'a, H, T> crate::Perform for Performer<'a, H, T>
 where
     H: Handler + 'a,
@@ -1445,25 +1466,65 @@ where
 
     #[inline]
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        debug!(
-            "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
-            params, intermediates, ignore, action
-        );
+        const SIXEL_ACTION: char = 'q';
+        const SIXEL_MAX_PARAMS: usize = 3;
+        match action {
+            SIXEL_ACTION
+                if self.handler.supports_sixel()
+                    && !ignore
+                    && intermediates.is_empty()
+                    && params.len() <= SIXEL_MAX_PARAMS
+                    && params.iter().all(|param| param.len() == 1) =>
+            {
+                let mut it = params.iter();
+                let mut next_p = || it.next().and_then(|p| p.first().cloned());
+                let params = SixelParams::new(next_p(), next_p(), next_p());
+                self.handler.sixel_start(params);
+                self.state.dcs_state = Some(DcsState::Sixel);
+            },
+            _ => debug!(
+                "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
+                params, intermediates, ignore, action
+            ),
+        }
     }
 
     #[inline]
     fn put(&mut self, byte: u8) {
-        debug!("[unhandled put] byte={:?}", byte);
+        match self.state.dcs_state {
+            Some(DcsState::Sixel) => self.handler.sixel_data(&[byte]),
+            None => debug!("[unhandled put] byte={:?}", byte),
+        };
     }
 
     #[inline]
     fn put_chunk(&mut self, bytes: &[u8]) {
-        debug!("[unhandled put] bytes={:?}", bytes);
+        match self.state.dcs_state {
+            Some(DcsState::Sixel) => self.handler.sixel_data(bytes),
+            None => debug!("[unhandled put] bytes={:?}", bytes),
+        };
     }
 
     #[inline]
     fn unhook_with(&mut self, end_of_data: u8) {
-        debug!("[unhandled unhook] terminating with {:?}", end_of_data);
+        match self.state.dcs_state {
+            Some(DcsState::Sixel) => {
+                match end_of_data {
+                    C1::ST => self.handler.sixel_finish(/* terminated = */ true),
+                    C0::ESC => self.handler.sixel_finish(/* terminated = */ false),
+                    C0::CAN | C0::SUB => self.handler.sixel_cancel(),
+                    _ => {
+                        debug!(
+                            "[unrecognized end of data] terminating sixel with {:?}",
+                            end_of_data
+                        );
+                        self.handler.sixel_cancel();
+                    },
+                }
+                self.state.dcs_state = None;
+            },
+            None => debug!("[unhandled unhook]"),
+        };
     }
 
     #[inline]
@@ -2216,6 +2277,15 @@ mod tests {
         cwd: Option<String>,
         title_pushes: usize,
         title_pops: usize,
+        sixels: Vec<MockSixel>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MockSixel {
+        params: SixelParams,
+        data: Vec<u8>,
+        cancelled: bool,
+        terminated: Option<bool>,
     }
 
     impl Handler for MockHandler {
@@ -2259,6 +2329,40 @@ mod tests {
         fn pop_title(&mut self) {
             self.title_pops += 1;
         }
+
+        fn supports_sixel(&self) -> bool {
+            true
+        }
+
+        fn sixel_start(&mut self, params: SixelParams) {
+            self.sixels.push(MockSixel {
+                params,
+                data: Vec::new(),
+                cancelled: false,
+                terminated: None,
+            });
+        }
+
+        #[track_caller]
+        fn sixel_data(&mut self, data: &[u8]) {
+            let sixel = self.sixels.last_mut().expect("at least one sixel");
+            assert_ne!(data, []);
+            sixel.data.extend_from_slice(data)
+        }
+
+        #[track_caller]
+        fn sixel_cancel(&mut self) {
+            let sixel = self.sixels.last_mut().expect("at least one sixel");
+            assert_eq!(sixel.cancelled, false);
+            sixel.cancelled = true;
+        }
+
+        #[track_caller]
+        fn sixel_finish(&mut self, terminated: bool) {
+            let sixel = self.sixels.last_mut().expect("at least one sixel");
+            assert_eq!(sixel.terminated, None);
+            sixel.terminated = Some(terminated);
+        }
     }
 
     impl Default for MockHandler {
@@ -2273,6 +2377,7 @@ mod tests {
                 cwd: None,
                 title_pushes: 0,
                 title_pops: 0,
+                sixels: Vec::new(),
             }
         }
     }
@@ -2718,5 +2823,236 @@ mod tests {
 
         assert_eq!(handler.title_pushes, 0);
         assert_eq!(handler.title_pops, 0);
+    }
+
+    #[test]
+    fn sixel_start_and_finish_with_st() {
+        const BYTES: &[u8] = b"\x1bP11;12;13q\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::new(Some(11), Some(12), Some(13)),
+            data: b"".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_omitted_params_default_first_param_to_zero() {
+        const BYTES: &[u8] = b"\x1bPq\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_data_finished_with_st() {
+        const BYTES: &[u8] = b"\x1bP0;0;0qabc\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::new(Some(0), Some(0), Some(0)),
+            data: b"abc".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_data_split_across_advances() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1bPqab");
+        parser.advance(&mut handler, b"cd\x9c");
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"abcd".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_data_may_contain_c0_controls() {
+        const BYTES: &[u8] = b"\x1bPq\x00\x17\x19\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"\x00\x17\x19".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_del_is_ignored() {
+        const BYTES: &[u8] = b"\x1bPqa\x7fb\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"ab".into(),
+            cancelled: false,
+            terminated: Some(true),
+        }]);
+    }
+
+    #[test]
+    fn sixel_finish_on_esc() {
+        const BYTES: &[u8] = b"\x1bPq\x1b";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"".into(),
+            cancelled: false,
+            terminated: Some(false),
+        }]);
+    }
+
+    #[test]
+    fn sixel_cancel_on_can() {
+        const BYTES: &[u8] = b"\x1bPqabc\x18";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"abc".into(),
+            cancelled: true,
+            terminated: None,
+        }]);
+    }
+
+    #[test]
+    fn sixel_cancel_on_sub() {
+        const BYTES: &[u8] = b"\x1bPqabc\x1a";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, vec![MockSixel {
+            params: SixelParams::default(),
+            data: b"abc".into(),
+            cancelled: true,
+            terminated: None,
+        }]);
+    }
+
+    #[test]
+    fn sixel_state_reset_after_termination() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1bPq\x9c");
+        parser.advance(&mut handler, b"\x1bPqabc\x9c");
+        parser.advance(&mut handler, b"\x1bPqdef\x9c");
+
+        assert_eq!(handler.sixels, vec![
+            MockSixel {
+                params: SixelParams::default(),
+                data: b"".into(),
+                cancelled: false,
+                terminated: Some(true),
+            },
+            MockSixel {
+                params: SixelParams::default(),
+                data: b"abc".into(),
+                cancelled: false,
+                terminated: Some(true),
+            },
+            MockSixel {
+                params: SixelParams::default(),
+                data: b"def".into(),
+                cancelled: false,
+                terminated: Some(true),
+            },
+        ]);
+    }
+
+    #[test]
+    fn sixel_non_sixel_dcs_is_ignored() {
+        const BYTES: &[u8] = b"\x1bP|x\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, []);
+    }
+
+    #[test]
+    fn sixel_control_characters_not_ignored() {
+        const BYTES: &[u8] = b"\x1bP|x\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, BYTES);
+
+        assert_eq!(handler.sixels, []);
+    }
+
+    #[test]
+    fn sixel_ignored_with_more_than_three_params() {
+        let bytes = b"\x1bP1;2;3;4qx\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, bytes);
+
+        assert_eq!(handler.sixels, []);
+    }
+
+    #[test]
+    fn sixel_ignored_with_subparams() {
+        let bytes = b"\x1bP1:0;2;3q\x9c";
+
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, bytes);
+
+        assert_eq!(handler.sixels, []);
     }
 }
